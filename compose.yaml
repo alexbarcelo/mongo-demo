@@ -1,0 +1,181 @@
+# MongoDB Sharded Cluster Demo
+#
+# Architecture:
+#
+#   ┌─────────────────────────────────────────────────────────────┐
+#   │                     Config Server RS                        │
+#   │          configsvr1 ── configsvr2 ── configsvr3             │
+#   │                    (replSet: configRS)                      │
+#   └──────────────────────────┬──────────────────────────────────┘
+#                              │ metadata
+#                         ┌────▼─────┐
+#                         │  mongos  │ ← query router (port 27017)
+#                         └────┬─────┘
+#               ┌──────────────┴──────────────┐
+#        ┌──────▼──────┐               ┌──────▼──────┐
+#        │   Shard 1   │               │   Shard 2   │
+#        │  (replSet:  │               │  (replSet:  │
+#        │    rs1)     │               │    rs2)     │
+#        │ ──────────  │               │ ──────────  │
+#        │  shard1a    │               │  shard2a    │
+#        │  shard1b    │               │  shard2b    │
+#        │  shard1-arb │               │  shard2-arb │
+#        └─────────────┘               └─────────────┘
+#
+# Startup order managed by healthchecks:
+#   mongods healthy → mongos-entrypoint inits RSes → mongos starts
+#   → cluster-init adds shards + seeds data → mongo-express connects
+
+name: mongo-sharding-demo
+
+services:
+
+  # ─── Config Server Replica Set (3 nodes) ─────────────────────────────────────
+  # Config servers store cluster metadata: shard registry, chunk ranges,
+  # balancer state. Must be a replica set (CSRS) in MongoDB 3.4+.
+
+  configsvr1:
+    image: mongo:8.2
+    hostname: configsvr1
+    command: mongod --configsvr --replSet configRS --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [configsvr1-data:/data/db]
+    healthcheck: &mongo-hc
+      test: ["CMD", "mongosh", "--port", "27017", "--eval", "db.adminCommand('ping').ok", "--quiet"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  configsvr2:
+    image: mongo:8.2
+    hostname: configsvr2
+    command: mongod --configsvr --replSet configRS --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [configsvr2-data:/data/db]
+    healthcheck: *mongo-hc
+
+  configsvr3:
+    image: mongo:8.2
+    hostname: configsvr3
+    command: mongod --configsvr --replSet configRS --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [configsvr3-data:/data/db]
+    healthcheck: *mongo-hc
+
+  # ─── Shard 1 Replica Set ─────────────────────────────────────────────────────
+  # Each shard holds a horizontal subset of the data (a set of chunks).
+  # A replica set provides high availability within the shard.
+  # Members: 2 data nodes + 1 arbiter (votes in elections, holds no data).
+
+  shard1a:
+    image: mongo:8.2
+    hostname: shard1a
+    command: mongod --shardsvr --replSet rs1 --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [shard1a-data:/data/db]
+    healthcheck: *mongo-hc
+
+  shard1b:
+    image: mongo:8.2
+    hostname: shard1b
+    command: mongod --shardsvr --replSet rs1 --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [shard1b-data:/data/db]
+    healthcheck: *mongo-hc
+
+  shard1-arbiter:
+    image: mongo:8.2
+    hostname: shard1-arbiter
+    # Arbiters are lightweight: they participate in elections but hold no data.
+    command: mongod --shardsvr --replSet rs1 --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [shard1-arb-data:/data/db]
+    healthcheck: *mongo-hc
+
+  # ─── Shard 2 Replica Set ─────────────────────────────────────────────────────
+
+  shard2a:
+    image: mongo:8.2
+    hostname: shard2a
+    command: mongod --shardsvr --replSet rs2 --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [shard2a-data:/data/db]
+    healthcheck: *mongo-hc
+
+  shard2b:
+    image: mongo:8.2
+    hostname: shard2b
+    command: mongod --shardsvr --replSet rs2 --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [shard2b-data:/data/db]
+    healthcheck: *mongo-hc
+
+  shard2-arbiter:
+    image: mongo:8.2
+    hostname: shard2-arbiter
+    command: mongod --shardsvr --replSet rs2 --port 27017 --dbpath /data/db --bind_ip_all
+    volumes: [shard2-arb-data:/data/db]
+    healthcheck: *mongo-hc
+
+  # ─── mongos (Query Router) ────────────────────────────────────────────────────
+  # mongos is a stateless router: it reads chunk metadata from the config
+  # servers and routes each operation to the correct shard(s).
+  # Applications connect only to mongos — shards are invisible to clients.
+  #
+  # The custom entrypoint (mongos-entrypoint.sh) bootstraps all replica sets
+  # before starting mongos, so mongos always finds a healthy configRS.
+
+  mongos:
+    image: mongo:8.2
+    hostname: mongos
+    entrypoint: ["/bin/bash", "/scripts/mongos-entrypoint.sh"]
+    volumes: [./scripts:/scripts:ro]
+    ports:
+      - "27017:27017"   # expose mongos to the host
+    depends_on:
+      configsvr1:     { condition: service_healthy }
+      configsvr2:     { condition: service_healthy }
+      configsvr3:     { condition: service_healthy }
+      shard1a:        { condition: service_healthy }
+      shard1b:        { condition: service_healthy }
+      shard1-arbiter: { condition: service_healthy }
+      shard2a:        { condition: service_healthy }
+      shard2b:        { condition: service_healthy }
+      shard2-arbiter: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD", "mongosh", "--port", "27017", "--eval", "db.adminCommand('ping').ok", "--quiet"]
+      interval: 5s
+      timeout: 5s
+      retries: 24
+      start_period: 90s   # give time for RS elections before declaring healthy
+
+  # ─── Cluster Init (one-shot) ──────────────────────────────────────────────────
+  # Runs once after mongos is healthy.
+  # Adds shards, enables sharding, shards the collections, and seeds data.
+
+  cluster-init:
+    image: mongo:8.2
+    volumes: [./scripts:/scripts:ro]
+    depends_on:
+      mongos: { condition: service_healthy }
+    entrypoint: ["mongosh", "--host", "mongos", "--port", "27017", "/scripts/init-cluster.js"]
+    restart: "no"
+
+  # ─── Web UI ───────────────────────────────────────────────────────────────────
+  # mongo-express provides a browser-based view of the cluster.
+  # Connect at http://localhost:8081
+
+  mongo-express:
+    image: mongo-express:latest
+    ports:
+      - "8081:8081"
+    environment:
+      ME_CONFIG_MONGODB_URL: "mongodb://mongos:27017/"
+      ME_CONFIG_BASICAUTH: "false"
+    depends_on:
+      mongos: { condition: service_healthy }
+    restart: unless-stopped
+
+# ─── Volumes ──────────────────────────────────────────────────────────────────
+volumes:
+  configsvr1-data:
+  configsvr2-data:
+  configsvr3-data:
+  shard1a-data:
+  shard1b-data:
+  shard1-arb-data:
+  shard2a-data:
+  shard2b-data:
+  shard2-arb-data:
